@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type Session struct {
 	Last        time.Time
 	Messages    []Message
 	Snippet     string
+	CWD         string
 	contentOnce sync.Once
 	content     string
 }
@@ -70,6 +72,11 @@ func Load(path string) ([]*Session, error) {
 		}
 
 		sessionRec.Messages = append(sessionRec.Messages, msg)
+		if sessionRec.CWD == "" {
+			if cwd := detectCWD(msg.Text); cwd != "" {
+				sessionRec.CWD = cwd
+			}
+		}
 		if when.Before(sessionRec.First) {
 			sessionRec.First = when
 		}
@@ -137,4 +144,71 @@ func (s *Session) Content() string {
 	})
 
 	return s.content
+}
+
+func detectCWD(text string) string {
+	lines := strings.Split(text, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		switch {
+		case strings.HasPrefix(lower, "cwd:"):
+			return normalizeCWD(trimmed[len("cwd:"):])
+		case strings.HasPrefix(lower, "workdir:"):
+			return normalizeCWD(trimmed[len("workdir:"):])
+		}
+	}
+	return ""
+}
+
+func normalizeCWD(raw string) string {
+	value := strings.TrimSpace(raw)
+	value = strings.Trim(value, "\"'")
+	if value == "" {
+		return ""
+	}
+	if strings.HasPrefix(value, "~") {
+		return value
+	}
+	clean := filepath.Clean(value)
+	if clean == "." {
+		return clean
+	}
+	return abbreviateHome(clean)
+}
+
+var (
+	homePathOnce sync.Once
+	cachedHome   string
+)
+
+func abbreviateHome(path string) string {
+	if path == "" {
+		return ""
+	}
+	home := getHomePath()
+	if home == "" {
+		return path
+	}
+	cleanPath := filepath.Clean(path)
+	if cleanPath == home {
+		return "~"
+	}
+	sep := string(os.PathSeparator)
+	if strings.HasPrefix(cleanPath, home+sep) {
+		return "~" + cleanPath[len(home):]
+	}
+	return path
+}
+
+func getHomePath() string {
+	homePathOnce.Do(func() {
+		if dir, err := os.UserHomeDir(); err == nil {
+			cachedHome = filepath.Clean(dir)
+		}
+	})
+	return cachedHome
 }

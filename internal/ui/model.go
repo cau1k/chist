@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atotto/clipboard"
 	"github.com/cau1k/chist-v2/internal/history"
 	"github.com/cau1k/chist-v2/internal/timing"
 	"github.com/charmbracelet/bubbles/key"
@@ -46,7 +47,12 @@ func (s sessionItem) Description() string {
 	if s.session == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s • %d messages", s.session.ID, len(s.session.Messages))
+	desc := fmt.Sprintf("%s • %d messages", s.session.ID, len(s.session.Messages))
+	cwd := s.session.CWD
+	if cwd == "" {
+		cwd = "(unknown)"
+	}
+	return desc + fmt.Sprintf(" • cwd: %s", cwd)
 }
 
 func (s sessionItem) FilterValue() string {
@@ -78,6 +84,7 @@ type Model struct {
 	entryHeights  map[string][]int
 	timings       *timing.Reporter
 	initCmd       tea.Cmd
+	initialized   bool
 }
 
 type entryRenderState struct {
@@ -165,6 +172,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmd := m.syncContent(true, true)
 				return m, cmd
 			}
+		case "c":
+			if m.list.FilterState() != list.Filtering {
+				if item, ok := m.list.SelectedItem().(sessionItem); ok && item.session != nil {
+					if cmd := copySessionIDCmd(item.session.ID); cmd != nil {
+						return m, cmd
+					}
+				}
+			}
 		}
 	}
 
@@ -225,7 +240,7 @@ func (m *Model) View() string {
 	if m.showAuxBlocks {
 		auxState = "visible"
 	}
-	help := lipgloss.NewStyle().Faint(true).Render(fmt.Sprintf("↑/↓ navigate • / search • esc clear search • b toggle blocks (%s) • q quit", auxState))
+	help := lipgloss.NewStyle().Faint(true).Render(fmt.Sprintf("↑/↓ navigate • / search • esc clear search • b toggle blocks (%s) • c copy session id • q quit", auxState))
 
 	return lipgloss.JoinVertical(
 		lipgloss.Left,
@@ -295,6 +310,7 @@ func (m *Model) syncContent(force bool, preserve bool) tea.Cmd {
 	} else {
 		delete(m.entryHeights, item.session.ID)
 	}
+	m.initialized = true
 	return cmd
 }
 
@@ -321,6 +337,9 @@ func (m *Model) applySizing() tea.Cmd {
 	}
 	m.markdown.SetWidth(m.viewport.Width - 2)
 	m.viewport.Height = m.height - 1
+	if !m.initialized {
+		return m.syncContent(true, true)
+	}
 	return m.syncContent(false, true)
 }
 
@@ -593,4 +612,15 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+func copySessionIDCmd(id string) tea.Cmd {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		_ = clipboard.WriteAll(id)
+		return nil
+	}
 }
