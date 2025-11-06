@@ -73,27 +73,29 @@ func (s sessionItem) Content() string {
 }
 
 type Model struct {
-	list          list.Model
-	viewport      viewport.Model
-	width         int
-	height        int
-	currentID     string
-	showAuxBlocks bool
-	entriesCache  map[string][]history.Entry
-	loadErrors    map[string]error
-	loading       map[string]bool
-	markdown      *markdownRenderer
-	renderCache   map[string]map[int]*entryRenderState
-	entryHeights  map[string][]int
-	lastFocus     map[string]int
-	timings       *timing.Reporter
-	initCmd       tea.Cmd
-	initialized   bool
+	list            list.Model
+	viewport        viewport.Model
+	width           int
+	height          int
+	currentID       string
+	showAuxBlocks   bool
+	entriesCache    map[string][]history.Entry
+	loadErrors      map[string]error
+	loading         map[string]bool
+	markdown        *markdownRenderer
+	renderCache     map[string]map[int]*entryRenderState
+	entryHeights    map[string][]int
+	lastFocus       map[string]int
+	markdownVersion int
+	timings         *timing.Reporter
+	initCmd         tea.Cmd
+	initialized     bool
 }
 
 type entryRenderState struct {
 	markdown    string
 	hasMarkdown bool
+	version     int
 }
 
 func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
@@ -127,16 +129,17 @@ func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
 	vp := viewport.New(0, 0)
 
 	m := &Model{
-		list:         l,
-		viewport:     vp,
-		entriesCache: make(map[string][]history.Entry),
-		loadErrors:   make(map[string]error),
-		loading:      make(map[string]bool),
-		markdown:     newMarkdownRenderer(),
-		renderCache:  make(map[string]map[int]*entryRenderState),
-		entryHeights: make(map[string][]int),
-		lastFocus:    make(map[string]int),
-		timings:      reporter,
+		list:            l,
+		viewport:        vp,
+		entriesCache:    make(map[string][]history.Entry),
+		loadErrors:      make(map[string]error),
+		loading:         make(map[string]bool),
+		markdown:        newMarkdownRenderer(),
+		renderCache:     make(map[string]map[int]*entryRenderState),
+		entryHeights:    make(map[string][]int),
+		lastFocus:       make(map[string]int),
+		markdownVersion: 1,
+		timings:         reporter,
 	}
 
 	if len(sessions) > 0 {
@@ -353,6 +356,9 @@ func (m *Model) applySizing() tea.Cmd {
 		return nil
 	}
 
+	prevViewportWidth := m.viewport.Width
+	prevMarkdownWidth := m.markdown.width
+
 	listWidth := m.width / 3
 	if listWidth < minListWidth {
 		listWidth = minListWidth
@@ -364,17 +370,43 @@ func (m *Model) applySizing() tea.Cmd {
 		listWidth = minListWidth
 	}
 
-	m.list.SetSize(listWidth, m.height-helpHeight)
-	m.viewport.Width = m.width - listWidth - 1
-	if m.viewport.Width < 20 {
-		m.viewport.Width = 20
+	listHeight := m.height - helpHeight
+	if listHeight < 0 {
+		listHeight = 0
 	}
-	m.markdown.SetWidth(m.viewport.Width - 2)
+	m.list.SetSize(listWidth, listHeight)
+
+	newViewportWidth := m.width - listWidth - 1
+	if newViewportWidth < 20 {
+		newViewportWidth = 20
+	}
+	m.viewport.Width = newViewportWidth
+
 	m.viewport.Height = m.height - 1
+	if m.viewport.Height < 1 {
+		m.viewport.Height = 1
+	}
+
+	newMarkdownWidth := newViewportWidth - 2
+	if newMarkdownWidth <= 0 {
+		newMarkdownWidth = newViewportWidth
+	}
+
+	markdownWidthChanged := newMarkdownWidth != prevMarkdownWidth
+	if markdownWidthChanged {
+		m.bumpMarkdownVersion()
+	}
+	m.markdown.SetWidth(newMarkdownWidth)
+
+	widthChanged := newViewportWidth != prevViewportWidth || markdownWidthChanged
 	if !m.initialized {
 		return m.syncContent(true, true)
 	}
-	return m.syncContent(false, true)
+	if widthChanged {
+		return m.syncContent(true, true)
+	}
+
+	return nil
 }
 
 func (m *Model) shouldRerenderOnScroll(sessionID string) bool {
@@ -394,6 +426,13 @@ func (m *Model) shouldRerenderOnScroll(sessionID string) bool {
 	}
 
 	return absInt(focus-prevFocus) >= markdownRadius
+}
+
+func (m *Model) bumpMarkdownVersion() {
+	m.markdownVersion++
+	if m.markdownVersion <= 0 {
+		m.markdownVersion = 1
+	}
 }
 
 func (m *Model) applyInitialSizing() {
@@ -424,7 +463,11 @@ func (m *Model) applyInitialSizing() {
 	if m.markdown.width <= 0 {
 		m.markdown.SetWidth(m.viewport.Width)
 	}
+	m.bumpMarkdownVersion()
 	m.viewport.Height = m.height - 1
+	if m.viewport.Height < 1 {
+		m.viewport.Height = 1
+	}
 }
 
 func (m *Model) ensureEntries(sessionID string) ([]history.Entry, tea.Cmd, error) {
@@ -593,11 +636,12 @@ func (m *Model) entryBody(sessionID string, entryIndex int, entry history.Entry,
 		cache[entryIndex] = state
 	}
 
-	if !state.hasMarkdown {
+	if !state.hasMarkdown || state.version != m.markdownVersion {
 		stop := m.startTiming("ui.entryBody.markdown")
 		state.markdown = strings.TrimSpace(m.markdown.Render(entry.Body))
 		stop()
 		state.hasMarkdown = true
+		state.version = m.markdownVersion
 	}
 
 	return state.markdown
