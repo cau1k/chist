@@ -18,6 +18,9 @@ import (
 const (
 	minListWidth = 32
 	helpHeight   = 2
+
+	initialMarkdownCount = 7
+	markdownRadius       = 3
 )
 
 var (
@@ -82,6 +85,7 @@ type Model struct {
 	markdown      *markdownRenderer
 	renderCache   map[string]map[int]*entryRenderState
 	entryHeights  map[string][]int
+	lastFocus     map[string]int
 	timings       *timing.Reporter
 	initCmd       tea.Cmd
 	initialized   bool
@@ -131,8 +135,22 @@ func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
 		markdown:     newMarkdownRenderer(),
 		renderCache:  make(map[string]map[int]*entryRenderState),
 		entryHeights: make(map[string][]int),
+		lastFocus:    make(map[string]int),
 		timings:      reporter,
 	}
+
+	if len(sessions) > 0 {
+		session := sessions[0]
+		if entries, err := history.LoadEntries(session.ID); err == nil {
+			m.entriesCache[session.ID] = entries
+		} else {
+			m.loadErrors[session.ID] = err
+		}
+	}
+
+	m.width = 80
+	m.height = 24
+	m.applyInitialSizing()
 
 	m.initCmd = m.syncContent(true, false)
 	return m
@@ -200,10 +218,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	offsetChanged := m.viewport.YOffset != prevOffset
-	force := offsetChanged
-	preserve := offsetChanged
+	force := false
+	preserve := false
+
+	var selected sessionItem
+	itemSelected := false
 	if item, ok := m.list.SelectedItem().(sessionItem); ok {
-		if item.session.ID != prevID {
+		selected = item
+		itemSelected = true
+	}
+
+	if offsetChanged && itemSelected && selected.session != nil && selected.session.ID == m.currentID {
+		if m.shouldRerenderOnScroll(selected.session.ID) {
+			force = true
+			preserve = true
+		}
+	}
+
+	if itemSelected {
+		if selected.session.ID != prevID {
 			force = true
 			preserve = false
 		}
@@ -225,10 +258,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) View() string {
-	if m.width == 0 || m.height == 0 {
-		return "Loading..."
-	}
-
 	main := lipgloss.JoinHorizontal(
 		lipgloss.Top,
 		m.list.View(),
@@ -283,7 +312,11 @@ func (m *Model) syncContent(force bool, preserve bool) tea.Cmd {
 	}
 
 	if entries == nil {
-		m.viewport.SetContent("Loading session...")
+		fallback := strings.TrimSpace(item.Content())
+		if fallback == "" {
+			fallback = "(loading session)"
+		}
+		m.viewport.SetContent(fallback)
 		m.viewport.GotoTop()
 		return cmd
 	}
@@ -309,6 +342,7 @@ func (m *Model) syncContent(force bool, preserve bool) tea.Cmd {
 		m.entryHeights[item.session.ID] = heights
 	} else {
 		delete(m.entryHeights, item.session.ID)
+		delete(m.lastFocus, item.session.ID)
 	}
 	m.initialized = true
 	return cmd
@@ -341,6 +375,56 @@ func (m *Model) applySizing() tea.Cmd {
 		return m.syncContent(true, true)
 	}
 	return m.syncContent(false, true)
+}
+
+func (m *Model) shouldRerenderOnScroll(sessionID string) bool {
+	heights, ok := m.entryHeights[sessionID]
+	if !ok || len(heights) == 0 {
+		return true
+	}
+
+	focus := m.focusIndex(len(heights), heights)
+	if focus < 0 {
+		return false
+	}
+
+	prevFocus, ok := m.lastFocus[sessionID]
+	if !ok {
+		return true
+	}
+
+	return absInt(focus-prevFocus) >= markdownRadius
+}
+
+func (m *Model) applyInitialSizing() {
+	if m.width <= 0 {
+		m.width = 80
+	}
+	if m.height <= 0 {
+		m.height = 24
+	}
+
+	listWidth := m.width / 3
+	if listWidth < minListWidth {
+		listWidth = minListWidth
+	}
+	if listWidth > m.width-20 {
+		listWidth = m.width - 20
+	}
+	if listWidth < minListWidth {
+		listWidth = minListWidth
+	}
+
+	m.list.SetSize(listWidth, m.height-helpHeight)
+	m.viewport.Width = m.width - listWidth - 1
+	if m.viewport.Width < 20 {
+		m.viewport.Width = 20
+	}
+	m.markdown.SetWidth(m.viewport.Width - 2)
+	if m.markdown.width <= 0 {
+		m.markdown.SetWidth(m.viewport.Width)
+	}
+	m.viewport.Height = m.height - 1
 }
 
 func (m *Model) ensureEntries(sessionID string) ([]history.Entry, tea.Cmd, error) {
@@ -376,16 +460,13 @@ func (m *Model) renderEntries(sessionID string, entries []history.Entry) (string
 	}
 
 	if len(indices) == 0 {
+		delete(m.lastFocus, sessionID)
 		return "", nil
 	}
 
 	prevHeights := m.entryHeights[sessionID]
 	focus := m.focusIndex(len(indices), prevHeights)
-
-	const (
-		initialMarkdownCount = 7
-		markdownRadius       = 3
-	)
+	m.lastFocus[sessionID] = focus
 
 	cache := m.ensureRenderCache(sessionID)
 
@@ -588,6 +669,7 @@ func (m *Model) handleEntriesLoaded(msg entriesLoadedMsg) {
 	delete(m.loadErrors, msg.sessionID)
 	delete(m.renderCache, msg.sessionID)
 	delete(m.entryHeights, msg.sessionID)
+	delete(m.lastFocus, msg.sessionID)
 	m.entriesCache[msg.sessionID] = msg.entries
 }
 
