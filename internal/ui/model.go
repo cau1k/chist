@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cau1k/chist-v2/internal/history"
+	"github.com/cau1k/chist-v2/internal/timing"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -74,6 +75,7 @@ type Model struct {
 	markdown      *markdownRenderer
 	renderCache   map[string]map[int]*entryRenderState
 	entryHeights  map[string][]int
+	timings       *timing.Reporter
 }
 
 type entryRenderState struct {
@@ -81,7 +83,13 @@ type entryRenderState struct {
 	hasMarkdown bool
 }
 
-func NewModel(sessions []*history.Session) Model {
+func NewModel(sessions []*history.Session, reporter *timing.Reporter) Model {
+	stop := func() {}
+	if reporter != nil {
+		stop = reporter.Start("ui.newModel")
+	}
+	defer stop()
+
 	items := make([]list.Item, len(sessions))
 	for i := range sessions {
 		items[i] = sessionItem{session: sessions[i]}
@@ -113,6 +121,7 @@ func NewModel(sessions []*history.Session) Model {
 		markdown:     newMarkdownRenderer(),
 		renderCache:  make(map[string]map[int]*entryRenderState),
 		entryHeights: make(map[string][]int),
+		timings:      reporter,
 	}
 
 	m.syncContent(true, false)
@@ -213,6 +222,9 @@ func (m Model) View() string {
 }
 
 func (m *Model) syncContent(force bool, preserve bool) {
+	stop := m.startTiming("ui.syncContent")
+	defer stop()
+
 	item, ok := m.list.SelectedItem().(sessionItem)
 	if !ok {
 		if len(m.list.VisibleItems()) == 0 {
@@ -293,6 +305,9 @@ func (m *Model) applySizing() {
 }
 
 func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
+	stop := m.startTiming("ui.entriesFor")
+	defer stop()
+
 	if entries, ok := m.entriesCache[sessionID]; ok {
 		return entries, nil
 	}
@@ -301,7 +316,9 @@ func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
 		return nil, err
 	}
 
+	loadStop := m.startTiming("history.loadEntries")
 	entries, err := history.LoadEntries(sessionID)
+	loadStop()
 	if err != nil {
 		m.loadErrors[sessionID] = err
 		return nil, err
@@ -312,6 +329,9 @@ func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
 }
 
 func (m *Model) renderEntries(sessionID string, entries []history.Entry) (string, []int) {
+	stop := m.startTiming("ui.renderEntries")
+	defer stop()
+
 	indices := make([]int, 0, len(entries))
 	for i := range entries {
 		if entries[i].Hidden && !m.showAuxBlocks {
@@ -458,7 +478,9 @@ func (m *Model) entryBody(sessionID string, entryIndex int, entry history.Entry,
 	}
 
 	if !state.hasMarkdown {
+		stop := m.startTiming("ui.entryBody.markdown")
 		state.markdown = strings.TrimSpace(m.markdown.Render(entry.Body))
+		stop()
 		state.hasMarkdown = true
 	}
 
@@ -494,6 +516,13 @@ func (m *Model) focusIndex(total int, heights []int) int {
 		acc += h
 	}
 	return total - 1
+}
+
+func (m *Model) startTiming(name string) func() {
+	if m == nil || m.timings == nil || !m.timings.Enabled() {
+		return func() {}
+	}
+	return m.timings.Start(name)
 }
 
 func dayInfo(t time.Time) (string, string) {
