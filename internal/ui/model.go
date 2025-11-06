@@ -2,8 +2,10 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/cau1k/chist-v2/internal/history"
+	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
@@ -13,6 +15,11 @@ import (
 const (
 	minListWidth = 32
 	helpHeight   = 2
+)
+
+var (
+	headingStyle   = lipgloss.NewStyle().Bold(true)
+	mutedBodyStyle = lipgloss.NewStyle().Faint(true)
 )
 
 type sessionItem struct {
@@ -49,11 +56,14 @@ func (s sessionItem) Content() string {
 }
 
 type Model struct {
-	list      list.Model
-	viewport  viewport.Model
-	width     int
-	height    int
-	currentID string
+	list          list.Model
+	viewport      viewport.Model
+	width         int
+	height        int
+	currentID     string
+	showAuxBlocks bool
+	entriesCache  map[string][]history.Entry
+	loadErrors    map[string]error
 }
 
 func NewModel(sessions []*history.Session) Model {
@@ -71,11 +81,20 @@ func NewModel(sessions []*history.Session) Model {
 	l.SetShowPagination(false)
 	l.SetShowHelp(false)
 
+	keyMap := list.DefaultKeyMap()
+	keyMap.PrevPage = key.NewBinding(
+		key.WithKeys("left", "h", "pgup", "u"),
+		key.WithHelp("←/h/pgup", "prev page"),
+	)
+	l.KeyMap = keyMap
+
 	vp := viewport.New(0, 0)
 
 	m := Model{
-		list:     l,
-		viewport: vp,
+		list:         l,
+		viewport:     vp,
+		entriesCache: make(map[string][]history.Entry),
+		loadErrors:   make(map[string]error),
 	}
 
 	m.syncContent(true)
@@ -95,8 +114,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	if key, ok := msg.(tea.KeyMsg); ok {
-		if key.String() == "ctrl+c" {
+		switch key.String() {
+		case "ctrl+c":
 			return m, tea.Quit
+		case "q":
+			if m.list.FilterState() != list.Filtering {
+				return m, tea.Quit
+			}
+		case "b":
+			if m.list.FilterState() != list.Filtering {
+				m.showAuxBlocks = !m.showAuxBlocks
+				m.syncContent(true)
+				return m, nil
+			}
 		}
 	}
 
@@ -145,7 +175,11 @@ func (m Model) View() string {
 		m.viewport.View(),
 	)
 
-	help := lipgloss.NewStyle().Faint(true).Render("↑/↓ navigate • / search • esc clear search • q quit")
+	auxState := "hidden"
+	if m.showAuxBlocks {
+		auxState = "visible"
+	}
+	help := lipgloss.NewStyle().Faint(true).Render(fmt.Sprintf("↑/↓ navigate • / search • esc clear search • b toggle blocks (%s) • q quit", auxState))
 
 	return lipgloss.JoinVertical(
 		lipgloss.Left,
@@ -171,7 +205,29 @@ func (m *Model) syncContent(force bool) {
 	}
 
 	m.currentID = item.session.ID
-	m.viewport.SetContent(item.Content())
+
+	entries, err := m.entriesFor(item.session.ID)
+	if err != nil {
+		fallback := strings.TrimSpace(item.Content())
+		if fallback == "" {
+			m.viewport.SetContent(fmt.Sprintf("Unable to load session log: %v", err))
+		} else {
+			m.viewport.SetContent(fmt.Sprintf("Unable to load session log: %v\n\n%s", err, fallback))
+		}
+		m.viewport.GotoTop()
+		return
+	}
+
+	content := renderEntries(entries, m.showAuxBlocks)
+	if content == "" {
+		if m.showAuxBlocks {
+			content = "No messages to display."
+		} else {
+			content = "No visible messages. Press b to show tool calls and thinking."
+		}
+	}
+
+	m.viewport.SetContent(content)
 	m.viewport.GotoTop()
 }
 
@@ -198,4 +254,59 @@ func (m *Model) applySizing() {
 	}
 	m.viewport.Height = m.height - 1
 	m.syncContent(false)
+}
+
+func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
+	if entries, ok := m.entriesCache[sessionID]; ok {
+		return entries, nil
+	}
+
+	if err, ok := m.loadErrors[sessionID]; ok {
+		return nil, err
+	}
+
+	entries, err := history.LoadEntries(sessionID)
+	if err != nil {
+		m.loadErrors[sessionID] = err
+		return nil, err
+	}
+
+	m.entriesCache[sessionID] = entries
+	return entries, nil
+}
+
+func renderEntries(entries []history.Entry, showAux bool) string {
+	segments := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Hidden && !showAux {
+			continue
+		}
+		segments = append(segments, formatEntry(entry))
+	}
+	return strings.Join(segments, "\n\n")
+}
+
+func formatEntry(entry history.Entry) string {
+	header := entry.Title
+	if header == "" {
+		header = strings.ToUpper(string(entry.Kind))
+	}
+
+	body := indentBody(entry.Body)
+	if body == "" {
+		return headingStyle.Render(header)
+	}
+
+	if entry.Kind == history.EntryReasoning {
+		body = mutedBodyStyle.Render(body)
+	}
+
+	return headingStyle.Render(header) + "\n" + body
+}
+
+func indentBody(body string) string {
+	if body == "" {
+		return ""
+	}
+	return "  " + strings.ReplaceAll(body, "\n", "\n  ")
 }
