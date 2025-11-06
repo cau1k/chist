@@ -72,6 +72,13 @@ type Model struct {
 	entriesCache  map[string][]history.Entry
 	loadErrors    map[string]error
 	markdown      *markdownRenderer
+	renderCache   map[string]map[int]*entryRenderState
+	entryHeights  map[string][]int
+}
+
+type entryRenderState struct {
+	markdown    string
+	hasMarkdown bool
 }
 
 func NewModel(sessions []*history.Session) Model {
@@ -104,9 +111,11 @@ func NewModel(sessions []*history.Session) Model {
 		entriesCache: make(map[string][]history.Entry),
 		loadErrors:   make(map[string]error),
 		markdown:     newMarkdownRenderer(),
+		renderCache:  make(map[string]map[int]*entryRenderState),
+		entryHeights: make(map[string][]int),
 	}
 
-	m.syncContent(true)
+	m.syncContent(true, false)
 	return m
 }
 
@@ -133,13 +142,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "b":
 			if m.list.FilterState() != list.Filtering {
 				m.showAuxBlocks = !m.showAuxBlocks
-				m.syncContent(true)
+				m.syncContent(true, true)
 				return m, nil
 			}
 		}
 	}
 
 	prevID := m.currentID
+	prevOffset := m.viewport.YOffset
 
 	var cmds []tea.Cmd
 
@@ -154,20 +164,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 
-	force := false
+	offsetChanged := m.viewport.YOffset != prevOffset
+	force := offsetChanged
+	preserve := offsetChanged
 	if item, ok := m.list.SelectedItem().(sessionItem); ok {
 		if item.session.ID != prevID {
 			force = true
+			preserve = false
 		}
 	} else if prevID != "" {
 		force = true
+		preserve = false
 	}
 
 	if _, ok := msg.(list.FilterMatchesMsg); ok {
 		force = true
+		preserve = false
 	}
 
-	m.syncContent(force)
+	m.syncContent(force, preserve)
 
 	return m, tea.Batch(cmds...)
 }
@@ -197,7 +212,7 @@ func (m Model) View() string {
 	)
 }
 
-func (m *Model) syncContent(force bool) {
+func (m *Model) syncContent(force bool, preserve bool) {
 	item, ok := m.list.SelectedItem().(sessionItem)
 	if !ok {
 		if len(m.list.VisibleItems()) == 0 {
@@ -227,7 +242,9 @@ func (m *Model) syncContent(force bool) {
 		return
 	}
 
-	content := m.renderEntries(entries)
+	prevOffset := m.viewport.YOffset
+
+	content, heights := m.renderEntries(item.session.ID, entries)
 	if content == "" {
 		if m.showAuxBlocks {
 			content = "No messages to display."
@@ -237,7 +254,16 @@ func (m *Model) syncContent(force bool) {
 	}
 
 	m.viewport.SetContent(content)
-	m.viewport.GotoTop()
+	if preserve {
+		m.viewport.SetYOffset(prevOffset)
+	} else {
+		m.viewport.GotoTop()
+	}
+	if heights != nil {
+		m.entryHeights[item.session.ID] = heights
+	} else {
+		delete(m.entryHeights, item.session.ID)
+	}
 }
 
 func (m *Model) applySizing() {
@@ -263,7 +289,7 @@ func (m *Model) applySizing() {
 	}
 	m.markdown.SetWidth(m.viewport.Width - 2)
 	m.viewport.Height = m.height - 1
-	m.syncContent(false)
+	m.syncContent(false, true)
 }
 
 func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
@@ -285,63 +311,105 @@ func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
 	return entries, nil
 }
 
-func (m *Model) renderEntries(entries []history.Entry) string {
-	visible := make([]history.Entry, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Hidden && !m.showAuxBlocks {
+func (m *Model) renderEntries(sessionID string, entries []history.Entry) (string, []int) {
+	indices := make([]int, 0, len(entries))
+	for i := range entries {
+		if entries[i].Hidden && !m.showAuxBlocks {
 			continue
 		}
-		visible = append(visible, entry)
+		indices = append(indices, i)
 	}
 
-	if len(visible) == 0 {
-		return ""
+	if len(indices) == 0 {
+		return "", nil
 	}
 
-	var b strings.Builder
-	var lastDay string
+	prevHeights := m.entryHeights[sessionID]
+	focus := m.focusIndex(len(indices), prevHeights)
 
-	for i, entry := range visible {
-		dayKey, dayLabel := dayInfo(entry.When)
-		if dayKey != "" && dayKey != lastDay {
-			if b.Len() > 0 {
-				b.WriteString("\n\n")
-			}
-			b.WriteString(dayHeadingStyle.Render(dayLabel))
-			b.WriteString("\n")
-			lastDay = dayKey
-		} else if i > 0 {
-			b.WriteString("\n\n")
+	const (
+		initialMarkdownCount = 7
+		markdownRadius       = 3
+	)
+
+	cache := m.ensureRenderCache(sessionID)
+
+	var (
+		b       strings.Builder
+		lastDay string
+		heights = make([]int, 0, len(indices))
+	)
+
+	for pos, idx := range indices {
+		entry := entries[idx]
+
+		useMarkdown := pos < initialMarkdownCount ||
+			(focus >= 0 && absInt(pos-focus) <= markdownRadius)
+
+		segment := m.renderEntrySegment(sessionID, idx, entry, useMarkdown, &lastDay, cache)
+		if segment == "" {
+			heights = append(heights, 0)
+			continue
 		}
 
-		b.WriteString(m.formatEntry(entry))
+		if pos > 0 && b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(segment)
+
+		lines := countLines(segment)
+		if pos > 0 {
+			lines += 2
+		}
+		if lines <= 0 {
+			lines = 1
+		}
+		heights = append(heights, lines)
 	}
 
-	return b.String()
+	return b.String(), heights
 }
 
-func (m *Model) formatEntry(entry history.Entry) string {
+func (m *Model) renderEntrySegment(sessionID string, entryIndex int, entry history.Entry, useMarkdown bool, lastDay *string, cache map[int]*entryRenderState) string {
+	parts := make([]string, 0, 2)
+
+	dayKey, dayLabel := dayInfo(entry.When)
+	if dayKey != "" && dayKey != *lastDay {
+		parts = append(parts, dayHeadingStyle.Render(dayLabel))
+		*lastDay = dayKey
+	}
+
+	formatted := m.formatEntry(sessionID, entryIndex, entry, useMarkdown, cache)
+	if formatted == "" {
+		return strings.Join(parts, "\n")
+	}
+
+	parts = append(parts, formatted)
+	return strings.Join(parts, "\n")
+}
+
+func (m *Model) formatEntry(sessionID string, entryIndex int, entry history.Entry, useMarkdown bool, cache map[int]*entryRenderState) string {
 	switch entry.Kind {
 	case history.EntryUser:
-		return m.renderConversationEntry(entry, userChipStyle)
+		return m.renderConversationEntry(entry, userChipStyle, m.entryBody(sessionID, entryIndex, entry, useMarkdown, cache))
 	case history.EntryAssistant:
-		return m.renderConversationEntry(entry, assistantChipStyle)
+		return m.renderConversationEntry(entry, assistantChipStyle, m.entryBody(sessionID, entryIndex, entry, useMarkdown, cache))
 	case history.EntryReasoning:
+		body := m.entryBody(sessionID, entryIndex, entry, useMarkdown, cache)
 		meta := mutedBodyStyle.Render(headingStyle.Render(entry.Title))
 		if !entry.When.IsZero() {
 			meta = lipgloss.JoinHorizontal(lipgloss.Top, meta, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
 		}
-		body := strings.TrimSpace(m.markdown.Render(entry.Body))
 		if body == "" {
 			return meta
 		}
 		return meta + "\n" + mutedBodyStyle.Render(body)
 	default:
-		return m.renderGenericEntry(entry)
+		return m.renderGenericEntry(entry, m.entryBody(sessionID, entryIndex, entry, useMarkdown, cache))
 	}
 }
 
-func (m *Model) renderConversationEntry(entry history.Entry, chip lipgloss.Style) string {
+func (m *Model) renderConversationEntry(entry history.Entry, chip lipgloss.Style, body string) string {
 	metaParts := []string{chip.Render(entry.Title)}
 	if !entry.When.IsZero() {
 		metaParts = append(metaParts, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
@@ -349,14 +417,13 @@ func (m *Model) renderConversationEntry(entry history.Entry, chip lipgloss.Style
 
 	meta := lipgloss.JoinHorizontal(lipgloss.Top, metaParts...)
 
-	body := strings.TrimSpace(m.markdown.Render(entry.Body))
-	if body == "" {
+	if strings.TrimSpace(body) == "" {
 		return meta
 	}
 	return meta + "\n" + body
 }
 
-func (m *Model) renderGenericEntry(entry history.Entry) string {
+func (m *Model) renderGenericEntry(entry history.Entry, body string) string {
 	header := entry.Title
 	if header == "" {
 		header = strings.ToUpper(string(entry.Kind))
@@ -367,16 +434,66 @@ func (m *Model) renderGenericEntry(entry history.Entry) string {
 		meta = lipgloss.JoinHorizontal(lipgloss.Top, meta, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
 	}
 
-	body := strings.TrimSpace(m.markdown.Render(entry.Body))
-	if body == "" {
+	if strings.TrimSpace(body) == "" {
 		return meta
 	}
 
-	if entry.Kind == history.EntryToolCall || entry.Kind == history.EntryToolResult {
-		return meta + "\n" + body
+	return meta + "\n" + body
+}
+
+func (m *Model) entryBody(sessionID string, entryIndex int, entry history.Entry, useMarkdown bool, cache map[int]*entryRenderState) string {
+	if strings.TrimSpace(entry.Body) == "" {
+		return ""
 	}
 
-	return meta + "\n" + body
+	if !useMarkdown {
+		delete(cache, entryIndex)
+		return strings.TrimSpace(entry.Body)
+	}
+
+	state := cache[entryIndex]
+	if state == nil {
+		state = &entryRenderState{}
+		cache[entryIndex] = state
+	}
+
+	if !state.hasMarkdown {
+		state.markdown = strings.TrimSpace(m.markdown.Render(entry.Body))
+		state.hasMarkdown = true
+	}
+
+	return state.markdown
+}
+
+func (m *Model) ensureRenderCache(sessionID string) map[int]*entryRenderState {
+	cache, ok := m.renderCache[sessionID]
+	if !ok {
+		cache = make(map[int]*entryRenderState)
+		m.renderCache[sessionID] = cache
+	}
+	return cache
+}
+
+func (m *Model) focusIndex(total int, heights []int) int {
+	if total == 0 {
+		return -1
+	}
+	if len(heights) != total {
+		return 0
+	}
+
+	offset := m.viewport.YOffset
+	acc := 0
+	for i, h := range heights {
+		if h <= 0 {
+			h = 1
+		}
+		if offset < acc+h {
+			return i
+		}
+		acc += h
+	}
+	return total - 1
 }
 
 func dayInfo(t time.Time) (string, string) {
@@ -386,4 +503,18 @@ func dayInfo(t time.Time) (string, string) {
 	loc := time.Now().Location()
 	tt := t.In(loc)
 	return tt.Format("2006-01-02"), tt.Format("Monday, Jan 02 2006")
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
