@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,12 +24,13 @@ type Message struct {
 }
 
 type Session struct {
-	ID       string
-	First    time.Time
-	Last     time.Time
-	Messages []Message
-	Snippet  string
-	Content  string
+	ID          string
+	First       time.Time
+	Last        time.Time
+	Messages    []Message
+	Snippet     string
+	contentOnce sync.Once
+	content     string
 }
 
 func Load(path string) ([]*Session, error) {
@@ -82,7 +84,7 @@ func Load(path string) ([]*Session, error) {
 
 	out := make([]*Session, 0, len(sessions))
 	for _, s := range sessions {
-		s.deriveContent()
+		s.prepareSnippet()
 		out = append(out, s)
 	}
 
@@ -97,23 +99,11 @@ func Load(path string) ([]*Session, error) {
 	return out, nil
 }
 
-func (s *Session) deriveContent() {
+func (s *Session) prepareSnippet() {
 	if len(s.Messages) == 0 {
 		s.Snippet = "(empty session)"
-		s.Content = ""
 		return
 	}
-
-	var b strings.Builder
-	for i, msg := range s.Messages {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString(fmt.Sprintf("[%s]\n", msg.When.Format(DisplayTimeFormat)))
-		b.WriteString(msg.Text)
-		b.WriteString("\n")
-	}
-	s.Content = strings.TrimSpace(b.String())
 
 	firstText := strings.TrimSpace(s.Messages[0].Text)
 	firstText = strings.ReplaceAll(firstText, "\n", " ")
@@ -121,4 +111,30 @@ func (s *Session) deriveContent() {
 		firstText = firstText[:77] + "..."
 	}
 	s.Snippet = firstText
+}
+
+func (s *Session) Content() string {
+	if s == nil {
+		return ""
+	}
+
+	s.contentOnce.Do(func() {
+		if len(s.Messages) == 0 {
+			s.content = ""
+			return
+		}
+
+		var b strings.Builder
+		for i, msg := range s.Messages {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(fmt.Sprintf("[%s]\n", msg.When.Format(DisplayTimeFormat)))
+			b.WriteString(msg.Text)
+			b.WriteString("\n")
+		}
+		s.content = strings.TrimSpace(b.String())
+	})
+
+	return s.content
 }

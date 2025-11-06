@@ -52,14 +52,14 @@ func (s sessionItem) FilterValue() string {
 	if s.session == nil {
 		return ""
 	}
-	return s.session.ID + " " + s.session.Content
+	return s.session.ID + " " + s.session.Content()
 }
 
 func (s sessionItem) Content() string {
 	if s.session == nil {
 		return ""
 	}
-	return s.session.Content
+	return s.session.Content()
 }
 
 type Model struct {
