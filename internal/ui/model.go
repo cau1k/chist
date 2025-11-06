@@ -72,10 +72,12 @@ type Model struct {
 	showAuxBlocks bool
 	entriesCache  map[string][]history.Entry
 	loadErrors    map[string]error
+	loading       map[string]bool
 	markdown      *markdownRenderer
 	renderCache   map[string]map[int]*entryRenderState
 	entryHeights  map[string][]int
 	timings       *timing.Reporter
+	initCmd       tea.Cmd
 }
 
 type entryRenderState struct {
@@ -83,7 +85,7 @@ type entryRenderState struct {
 	hasMarkdown bool
 }
 
-func NewModel(sessions []*history.Session, reporter *timing.Reporter) Model {
+func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
 	stop := func() {}
 	if reporter != nil {
 		stop = reporter.Start("ui.newModel")
@@ -113,31 +115,40 @@ func NewModel(sessions []*history.Session, reporter *timing.Reporter) Model {
 
 	vp := viewport.New(0, 0)
 
-	m := Model{
+	m := &Model{
 		list:         l,
 		viewport:     vp,
 		entriesCache: make(map[string][]history.Entry),
 		loadErrors:   make(map[string]error),
+		loading:      make(map[string]bool),
 		markdown:     newMarkdownRenderer(),
 		renderCache:  make(map[string]map[int]*entryRenderState),
 		entryHeights: make(map[string][]int),
 		timings:      reporter,
 	}
 
-	m.syncContent(true, false)
+	m.initCmd = m.syncContent(true, false)
 	return m
 }
 
-func (m Model) Init() tea.Cmd {
-	return nil
+func (m *Model) Init() tea.Cmd {
+	cmd := m.initCmd
+	m.initCmd = nil
+	return cmd
 }
 
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if loaded, ok := msg.(entriesLoadedMsg); ok {
+		m.handleEntriesLoaded(loaded)
+		cmd := m.syncContent(true, false)
+		return m, cmd
+	}
+
 	if win, ok := msg.(tea.WindowSizeMsg); ok {
 		m.width = win.Width
 		m.height = win.Height
-		m.applySizing()
-		return m, nil
+		cmd := m.applySizing()
+		return m, cmd
 	}
 
 	if key, ok := msg.(tea.KeyMsg); ok {
@@ -151,8 +162,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "b":
 			if m.list.FilterState() != list.Filtering {
 				m.showAuxBlocks = !m.showAuxBlocks
-				m.syncContent(true, true)
-				return m, nil
+				cmd := m.syncContent(true, true)
+				return m, cmd
 			}
 		}
 	}
@@ -191,12 +202,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		preserve = false
 	}
 
-	m.syncContent(force, preserve)
+	if cmd := m.syncContent(force, preserve); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 
 	return m, tea.Batch(cmds...)
 }
 
-func (m Model) View() string {
+func (m *Model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return "Loading..."
 	}
@@ -221,7 +234,7 @@ func (m Model) View() string {
 	)
 }
 
-func (m *Model) syncContent(force bool, preserve bool) {
+func (m *Model) syncContent(force bool, preserve bool) tea.Cmd {
 	stop := m.startTiming("ui.syncContent")
 	defer stop()
 
@@ -233,16 +246,16 @@ func (m *Model) syncContent(force bool, preserve bool) {
 			m.viewport.SetContent("No session selected.")
 		}
 		m.currentID = ""
-		return
+		return nil
 	}
 
 	if !force && item.session.ID == m.currentID {
-		return
+		return nil
 	}
 
 	m.currentID = item.session.ID
 
-	entries, err := m.entriesFor(item.session.ID)
+	entries, cmd, err := m.ensureEntries(item.session.ID)
 	if err != nil {
 		fallback := strings.TrimSpace(item.Content())
 		if fallback == "" {
@@ -251,7 +264,13 @@ func (m *Model) syncContent(force bool, preserve bool) {
 			m.viewport.SetContent(fmt.Sprintf("Unable to load session log: %v\n\n%s", err, fallback))
 		}
 		m.viewport.GotoTop()
-		return
+		return nil
+	}
+
+	if entries == nil {
+		m.viewport.SetContent("Loading session...")
+		m.viewport.GotoTop()
+		return cmd
 	}
 
 	prevOffset := m.viewport.YOffset
@@ -276,11 +295,12 @@ func (m *Model) syncContent(force bool, preserve bool) {
 	} else {
 		delete(m.entryHeights, item.session.ID)
 	}
+	return cmd
 }
 
-func (m *Model) applySizing() {
+func (m *Model) applySizing() tea.Cmd {
 	if m.width <= 0 || m.height <= 0 {
-		return
+		return nil
 	}
 
 	listWidth := m.width / 3
@@ -301,31 +321,27 @@ func (m *Model) applySizing() {
 	}
 	m.markdown.SetWidth(m.viewport.Width - 2)
 	m.viewport.Height = m.height - 1
-	m.syncContent(false, true)
+	return m.syncContent(false, true)
 }
 
-func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
+func (m *Model) ensureEntries(sessionID string) ([]history.Entry, tea.Cmd, error) {
 	stop := m.startTiming("ui.entriesFor")
 	defer stop()
 
 	if entries, ok := m.entriesCache[sessionID]; ok {
-		return entries, nil
+		return entries, nil, nil
 	}
 
 	if err, ok := m.loadErrors[sessionID]; ok {
-		return nil, err
+		return nil, nil, err
 	}
 
-	loadStop := m.startTiming("history.loadEntries")
-	entries, err := history.LoadEntries(sessionID)
-	loadStop()
-	if err != nil {
-		m.loadErrors[sessionID] = err
-		return nil, err
+	if m.loading[sessionID] {
+		return nil, nil, nil
 	}
 
-	m.entriesCache[sessionID] = entries
-	return entries, nil
+	m.loading[sessionID] = true
+	return nil, m.loadEntriesCmd(sessionID), nil
 }
 
 func (m *Model) renderEntries(sessionID string, entries []history.Entry) (string, []int) {
@@ -523,6 +539,37 @@ func (m *Model) startTiming(name string) func() {
 		return func() {}
 	}
 	return m.timings.Start(name)
+}
+
+func (m *Model) loadEntriesCmd(sessionID string) tea.Cmd {
+	reporter := m.timings
+	return func() tea.Msg {
+		stop := func() {}
+		if reporter != nil {
+			stop = reporter.Start("history.loadEntries")
+		}
+		entries, err := history.LoadEntries(sessionID)
+		stop()
+		return entriesLoadedMsg{sessionID: sessionID, entries: entries, err: err}
+	}
+}
+
+type entriesLoadedMsg struct {
+	sessionID string
+	entries   []history.Entry
+	err       error
+}
+
+func (m *Model) handleEntriesLoaded(msg entriesLoadedMsg) {
+	delete(m.loading, msg.sessionID)
+	if msg.err != nil {
+		m.loadErrors[msg.sessionID] = msg.err
+		return
+	}
+	delete(m.loadErrors, msg.sessionID)
+	delete(m.renderCache, msg.sessionID)
+	delete(m.entryHeights, msg.sessionID)
+	m.entriesCache[msg.sessionID] = msg.entries
 }
 
 func dayInfo(t time.Time) (string, string) {
