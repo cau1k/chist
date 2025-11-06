@@ -89,6 +89,8 @@ func Load(path string) ([]*Session, error) {
 		return nil, err
 	}
 
+	populateSessionMetadata(sessions)
+
 	out := make([]*Session, 0, len(sessions))
 	for _, s := range sessions {
 		s.prepareSnippet()
@@ -211,4 +213,63 @@ func getHomePath() string {
 		}
 	})
 	return cachedHome
+}
+
+func populateSessionMetadata(sessions map[string]*Session) {
+	if len(sessions) == 0 {
+		return
+	}
+
+	index, err := sessionLogIndex()
+	if err != nil {
+		return
+	}
+
+	for id, sess := range sessions {
+		if sess == nil || sess.CWD != "" {
+			continue
+		}
+
+		path, ok := index[id]
+		if !ok {
+			continue
+		}
+
+		if cwd := extractCWDFromLog(path); cwd != "" {
+			sess.CWD = cwd
+		}
+	}
+}
+
+func extractCWDFromLog(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 1024*1024), scannerMaxBuffer)
+
+	for scanner.Scan() {
+		var envelope struct {
+			Type    string `json:"type"`
+			Payload struct {
+				CWD string `json:"cwd"`
+			} `json:"payload"`
+		}
+
+		if err := json.Unmarshal(scanner.Bytes(), &envelope); err != nil {
+			continue
+		}
+		if envelope.Type == "session_meta" {
+			return normalizeCWD(envelope.Payload.CWD)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return ""
+	}
+
+	return ""
 }
