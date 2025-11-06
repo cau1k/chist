@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/cau1k/chist-v2/internal/history"
 	"github.com/charmbracelet/bubbles/key"
@@ -18,8 +19,14 @@ const (
 )
 
 var (
-	headingStyle   = lipgloss.NewStyle().Bold(true)
-	mutedBodyStyle = lipgloss.NewStyle().Faint(true)
+	headingStyle    = lipgloss.NewStyle().Bold(true)
+	dayHeadingStyle = lipgloss.NewStyle().Bold(true).Underline(true)
+	mutedBodyStyle  = lipgloss.NewStyle().Faint(true)
+
+	baseChipStyle      = lipgloss.NewStyle().Bold(true).Padding(0, 1).MarginRight(1).Align(lipgloss.Center)
+	userChipStyle      = baseChipStyle.Copy().Foreground(lipgloss.Color("#0f1419")).Background(lipgloss.Color("#9be7ff"))
+	assistantChipStyle = baseChipStyle.Copy().Foreground(lipgloss.Color("#0f1419")).Background(lipgloss.Color("#b5f3a6"))
+	timestampStyle     = lipgloss.NewStyle().Faint(true).MarginLeft(1)
 )
 
 type sessionItem struct {
@@ -64,6 +71,7 @@ type Model struct {
 	showAuxBlocks bool
 	entriesCache  map[string][]history.Entry
 	loadErrors    map[string]error
+	markdown      *markdownRenderer
 }
 
 func NewModel(sessions []*history.Session) Model {
@@ -95,6 +103,7 @@ func NewModel(sessions []*history.Session) Model {
 		viewport:     vp,
 		entriesCache: make(map[string][]history.Entry),
 		loadErrors:   make(map[string]error),
+		markdown:     newMarkdownRenderer(),
 	}
 
 	m.syncContent(true)
@@ -218,7 +227,7 @@ func (m *Model) syncContent(force bool) {
 		return
 	}
 
-	content := renderEntries(entries, m.showAuxBlocks)
+	content := m.renderEntries(entries)
 	if content == "" {
 		if m.showAuxBlocks {
 			content = "No messages to display."
@@ -252,6 +261,7 @@ func (m *Model) applySizing() {
 	if m.viewport.Width < 20 {
 		m.viewport.Width = 20
 	}
+	m.markdown.SetWidth(m.viewport.Width - 2)
 	m.viewport.Height = m.height - 1
 	m.syncContent(false)
 }
@@ -275,38 +285,105 @@ func (m *Model) entriesFor(sessionID string) ([]history.Entry, error) {
 	return entries, nil
 }
 
-func renderEntries(entries []history.Entry, showAux bool) string {
-	segments := make([]string, 0, len(entries))
+func (m *Model) renderEntries(entries []history.Entry) string {
+	visible := make([]history.Entry, 0, len(entries))
 	for _, entry := range entries {
-		if entry.Hidden && !showAux {
+		if entry.Hidden && !m.showAuxBlocks {
 			continue
 		}
-		segments = append(segments, formatEntry(entry))
+		visible = append(visible, entry)
 	}
-	return strings.Join(segments, "\n\n")
+
+	if len(visible) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	var lastDay string
+
+	for i, entry := range visible {
+		dayKey, dayLabel := dayInfo(entry.When)
+		if dayKey != "" && dayKey != lastDay {
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(dayHeadingStyle.Render(dayLabel))
+			b.WriteString("\n")
+			lastDay = dayKey
+		} else if i > 0 {
+			b.WriteString("\n\n")
+		}
+
+		b.WriteString(m.formatEntry(entry))
+	}
+
+	return b.String()
 }
 
-func formatEntry(entry history.Entry) string {
+func (m *Model) formatEntry(entry history.Entry) string {
+	switch entry.Kind {
+	case history.EntryUser:
+		return m.renderConversationEntry(entry, userChipStyle)
+	case history.EntryAssistant:
+		return m.renderConversationEntry(entry, assistantChipStyle)
+	case history.EntryReasoning:
+		meta := mutedBodyStyle.Render(headingStyle.Render(entry.Title))
+		if !entry.When.IsZero() {
+			meta = lipgloss.JoinHorizontal(lipgloss.Top, meta, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
+		}
+		body := strings.TrimSpace(m.markdown.Render(entry.Body))
+		if body == "" {
+			return meta
+		}
+		return meta + "\n" + mutedBodyStyle.Render(body)
+	default:
+		return m.renderGenericEntry(entry)
+	}
+}
+
+func (m *Model) renderConversationEntry(entry history.Entry, chip lipgloss.Style) string {
+	metaParts := []string{chip.Render(entry.Title)}
+	if !entry.When.IsZero() {
+		metaParts = append(metaParts, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
+	}
+
+	meta := lipgloss.JoinHorizontal(lipgloss.Top, metaParts...)
+
+	body := strings.TrimSpace(m.markdown.Render(entry.Body))
+	if body == "" {
+		return meta
+	}
+	return meta + "\n" + body
+}
+
+func (m *Model) renderGenericEntry(entry history.Entry) string {
 	header := entry.Title
 	if header == "" {
 		header = strings.ToUpper(string(entry.Kind))
 	}
 
-	body := indentBody(entry.Body)
+	meta := headingStyle.Render(header)
+	if !entry.When.IsZero() {
+		meta = lipgloss.JoinHorizontal(lipgloss.Top, meta, timestampStyle.Copy().Render(entry.When.Local().Format("15:04")))
+	}
+
+	body := strings.TrimSpace(m.markdown.Render(entry.Body))
 	if body == "" {
-		return headingStyle.Render(header)
+		return meta
 	}
 
-	if entry.Kind == history.EntryReasoning {
-		body = mutedBodyStyle.Render(body)
+	if entry.Kind == history.EntryToolCall || entry.Kind == history.EntryToolResult {
+		return meta + "\n" + body
 	}
 
-	return headingStyle.Render(header) + "\n" + body
+	return meta + "\n" + body
 }
 
-func indentBody(body string) string {
-	if body == "" {
-		return ""
+func dayInfo(t time.Time) (string, string) {
+	if t.IsZero() {
+		return "", ""
 	}
-	return "  " + strings.ReplaceAll(body, "\n", "\n  ")
+	loc := time.Now().Location()
+	tt := t.In(loc)
+	return tt.Format("2006-01-02"), tt.Format("Monday, Jan 02 2006")
 }

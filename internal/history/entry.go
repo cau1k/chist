@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 type EntryKind string
@@ -24,6 +25,7 @@ type Entry struct {
 	Title  string
 	Body   string
 	Hidden bool
+	When   time.Time
 }
 
 func LoadEntries(sessionID string) ([]Entry, error) {
@@ -59,6 +61,8 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 			continue
 		}
 
+		ts := parseTimestamp(envelope.Timestamp)
+
 		switch envelope.Type {
 		case "event_msg":
 			var payload eventPayload
@@ -75,6 +79,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Title:  "Thinking",
 						Body:   text,
 						Hidden: true,
+						When:   ts,
 					})
 				}
 			case "agent_message":
@@ -84,6 +89,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Kind:  EntryAssistant,
 						Title: "Assistant",
 						Body:  message,
+						When:  ts,
 					})
 				}
 			case "user_message":
@@ -93,6 +99,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Kind:  EntryUser,
 						Title: "User",
 						Body:  message,
+						When:  ts,
 					})
 				}
 			}
@@ -112,6 +119,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Title:  fmt.Sprintf("Tool call: %s", payload.Name),
 						Body:   body,
 						Hidden: true,
+						When:   ts,
 					})
 				}
 				if payload.CallID != "" && payload.Name != "" {
@@ -129,6 +137,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Title:  title,
 						Body:   body,
 						Hidden: true,
+						When:   ts,
 					})
 				}
 			case "reasoning":
@@ -139,6 +148,7 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 						Title:  "Thinking",
 						Body:   text,
 						Hidden: true,
+						When:   ts,
 					})
 				}
 			}
@@ -153,8 +163,9 @@ func LoadEntries(sessionID string) ([]Entry, error) {
 }
 
 type logEnvelope struct {
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload"`
+	Timestamp string          `json:"timestamp"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
 }
 
 type eventPayload struct {
@@ -183,4 +194,19 @@ type structuredText struct {
 type summaryFragment struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+}
+
+func parseTimestamp(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+
+	// common Codex timestamps follow RFC3339Nano
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts
+	}
+	return time.Time{}
 }
