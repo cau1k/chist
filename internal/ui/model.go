@@ -19,8 +19,8 @@ const (
 	minListWidth = 32
 	helpHeight   = 2
 
-	initialMarkdownCount = 7
-	markdownRadius       = 3
+	initialMarkdownCount = 1
+	markdownRadius       = 1
 
 	resizeDebounce = 40 * time.Millisecond
 )
@@ -100,6 +100,8 @@ type entryRenderState struct {
 	markdown    string
 	hasMarkdown bool
 	version     int
+	plain       string
+	hasPlain    bool
 }
 
 func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
@@ -144,15 +146,6 @@ func NewModel(sessions []*history.Session, reporter *timing.Reporter) *Model {
 		lastFocus:       make(map[string]int),
 		markdownVersion: 1,
 		timings:         reporter,
-	}
-
-	if len(sessions) > 0 {
-		session := sessions[0]
-		if entries, err := history.LoadEntries(session.ID); err == nil {
-			m.entriesCache[session.ID] = entries
-		} else {
-			m.loadErrors[session.ID] = err
-		}
 	}
 
 	m.width = 80
@@ -656,8 +649,16 @@ func (m *Model) entryBody(sessionID string, entryIndex int, entry history.Entry,
 	}
 
 	if !useMarkdown {
-		delete(cache, entryIndex)
-		return strings.TrimSpace(entry.Body)
+		state := cache[entryIndex]
+		if state == nil {
+			state = &entryRenderState{}
+			cache[entryIndex] = state
+		}
+		if !state.hasPlain {
+			state.plain = strings.TrimSpace(entry.Body)
+			state.hasPlain = true
+		}
+		return state.plain
 	}
 
 	state := cache[entryIndex]
