@@ -21,6 +21,8 @@ const (
 
 	initialMarkdownCount = 7
 	markdownRadius       = 3
+
+	resizeDebounce = 40 * time.Millisecond
 )
 
 var (
@@ -87,6 +89,8 @@ type Model struct {
 	entryHeights    map[string][]int
 	lastFocus       map[string]int
 	markdownVersion int
+	pendingResize   bool
+	pendingForce    bool
 	timings         *timing.Reporter
 	initCmd         tea.Cmd
 	initialized     bool
@@ -175,7 +179,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if win, ok := msg.(tea.WindowSizeMsg); ok {
 		m.width = win.Width
 		m.height = win.Height
-		cmd := m.applySizing()
+
+		force := m.applySizing()
+		cmd := m.scheduleResize(force)
+		return m, cmd
+	}
+
+	if _, ok := msg.(resizeSyncMsg); ok {
+		m.pendingResize = false
+		force := m.pendingForce
+		m.pendingForce = false
+		cmd := m.syncContent(force, true)
 		return m, cmd
 	}
 
@@ -259,6 +273,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	return m, tea.Batch(cmds...)
 }
+
+type resizeSyncMsg struct{}
 
 func (m *Model) View() string {
 	main := lipgloss.JoinHorizontal(
@@ -351,9 +367,9 @@ func (m *Model) syncContent(force bool, preserve bool) tea.Cmd {
 	return cmd
 }
 
-func (m *Model) applySizing() tea.Cmd {
+func (m *Model) applySizing() bool {
 	if m.width <= 0 || m.height <= 0 {
-		return nil
+		return false
 	}
 
 	prevViewportWidth := m.viewport.Width
@@ -398,15 +414,7 @@ func (m *Model) applySizing() tea.Cmd {
 	}
 	m.markdown.SetWidth(newMarkdownWidth)
 
-	widthChanged := newViewportWidth != prevViewportWidth || markdownWidthChanged
-	if !m.initialized {
-		return m.syncContent(true, true)
-	}
-	if widthChanged {
-		return m.syncContent(true, true)
-	}
-
-	return nil
+	return newViewportWidth != prevViewportWidth || markdownWidthChanged
 }
 
 func (m *Model) shouldRerenderOnScroll(sessionID string) bool {
@@ -426,6 +434,28 @@ func (m *Model) shouldRerenderOnScroll(sessionID string) bool {
 	}
 
 	return absInt(focus-prevFocus) >= markdownRadius
+}
+
+func (m *Model) scheduleResize(force bool) tea.Cmd {
+	if !m.initialized {
+		return m.syncContent(true, true)
+	}
+
+	if !force {
+		return nil
+	}
+
+	if force {
+		m.pendingForce = true
+	}
+	if m.pendingResize {
+		return nil
+	}
+
+	m.pendingResize = true
+	return tea.Tick(resizeDebounce, func(time.Time) tea.Msg {
+		return resizeSyncMsg{}
+	})
 }
 
 func (m *Model) bumpMarkdownVersion() {
